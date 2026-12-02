@@ -1030,6 +1030,11 @@
       return 0.35 + 0.65 * Math.min(1, (sc - CROSS_PCT) / span);
     }
     function isCross(mk) { return crossAlpha(mk) > 0; }
+    // The 8:40 AM reset lives in load(), which used to run only when the page
+    // opened. A tab left open overnight stayed on yesterday: the next day's
+    // work was credited to the old day, and the following reload then charged
+    // that next day as missed. Re-run the reset whenever the System day changes.
+    function checkRollover() { if (S && S.day !== sysDay()) { load(); render(true); } }
     // The streak moves at most once per System day. Clearing every daily credits
     // it; un-ticking one that day takes the credit back, so tick/untick/tick
     // can't farm it.
@@ -1136,6 +1141,12 @@
       if (!S.fixes.includes("fatigue-2026-11-19")) {
         S.fatigued = false;
         S.fixes.push("fatigue-2026-11-19");
+        setTimeout(save, 0);
+      }
+      // One-off: reward time set to 0 on request (also clears any missed-day debt).
+      if (!S.fixes.includes("bank-zero-2026-12-02")) {
+        S.bank = 0; S.bankStart = 0; S.debtMsg = "";
+        S.fixes.push("bank-zero-2026-12-02");
         setTimeout(save, 0);
       }
       // --- weekly reset (Monday 8:40 AM) ---
@@ -2730,6 +2741,9 @@
         cloudMsg = navigator.onLine ? "⚠ Sync failed: " + (e.message || e) : "Offline — changes will sync when you're back online.";
       }
       syncing = false; lastSyncTry = started;
+      // Roll the day over only after the cloud save is in, so the reset judges
+      // yesterday on the newest data rather than this device's stale copy.
+      checkRollover();
       if (S) refreshCloudCard();
       if (syncAgain) { syncAgain = false; sync(); }
     }
@@ -2895,6 +2909,10 @@
       window.addEventListener("online", () => sync());
       setInterval(() => { if (document.visibilityState === "visible") sync(); }, 60000);
     }
+    // Signed out / no cloud: nothing calls sync(), so watch the day change directly.
+    // (Signed in, sync() runs checkRollover itself once the cloud save is in.)
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && !cloudUser) checkRollover(); });
+    setInterval(() => { if (!cloudUser) checkRollover(); }, 30000);
 
     openDB().then(async () => {
       let signedIn = false;
