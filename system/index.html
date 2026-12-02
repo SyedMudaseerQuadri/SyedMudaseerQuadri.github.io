@@ -1035,6 +1035,23 @@
     // work was credited to the old day, and the following reload then charged
     // that next day as missed. Re-run the reset whenever the System day changes.
     function checkRollover() { if (S && S.day !== sysDay()) { load(); render(true); } }
+    // One-off refund of every missed-day penalty charged so far: they came from
+    // the overnight-tab bug above. Runs inside sync(), right after the cloud log
+    // is pulled, so penalties logged on every device are counted. The flag is set
+    // before anything else so it can never pay twice. bankStart moves with the
+    // bank so the refund doesn't count as today's earnings.
+    async function refundBugPenalties() {
+      if (!S || !Array.isArray(S.fixes) || S.fixes.includes("refund-penalties-2026-12-02")) return;
+      S.fixes.push("refund-penalties-2026-12-02");
+      const tx = await dbGetAll("transactions");
+      const back = tx.filter(t => t.type === "penalty" && t.min < 0).reduce((a, t) => a - t.min, 0);
+      if (back > 0) {
+        S.bank += back; S.bankStart = (S.bankStart || 0) + back; S.debtMsg = "";
+        logTx("refund", "Refund: missed-day penalties from the overnight bug", { min: back });
+        raidMsg = "↩️ Refunded " + back + "m — the missed-day penalties the bug charged you.";
+      }
+      save(); render(true);
+    }
     // The streak moves at most once per System day. Clearing every daily credits
     // it; un-ticking one that day takes the credit back, so tick/untick/tick
     // can't farm it.
@@ -2734,6 +2751,7 @@
       try {
         await syncState();
         const got = await pullLogs();
+        await refundBugPenalties();
         await pushLogs();
         lastSync = new Date(); cloudMsg = "";
         if (got && S) loadWorkTotals();
