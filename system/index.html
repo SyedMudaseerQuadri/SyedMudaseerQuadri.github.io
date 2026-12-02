@@ -1052,6 +1052,19 @@
       }
       save(); render(true);
     }
+    // One-off: the refund above paid back every penalty, real absences included
+    // (~1,026m). On request, the bank is set to exactly 240m instead. Runs after
+    // the refund in the same sync, so the refund can never land on top of it.
+    // bankStart shifts by the same amount so today's earnings aren't distorted.
+    function setBankOnce() {
+      if (!S || !Array.isArray(S.fixes) || S.fixes.includes("bank-240-2026-12-02")) return;
+      S.fixes.push("bank-240-2026-12-02");
+      const diff = 240 - S.bank;
+      S.bank = 240; S.bankStart = (S.bankStart || 0) + diff; S.debtMsg = "";
+      logTx("adjust", "Bank set to 240m (refund trimmed)", { min: diff });
+      raidMsg = "Bank set to 240m.";
+      save(); render(true);
+    }
     // The streak moves at most once per System day. Clearing every daily credits
     // it; un-ticking one that day takes the credit back, so tick/untick/tick
     // can't farm it.
@@ -2752,6 +2765,7 @@
         await syncState();
         const got = await pullLogs();
         await refundBugPenalties();
+        setBankOnce();
         await pushLogs();
         lastSync = new Date(); cloudMsg = "";
         if (got && S) loadWorkTotals();
