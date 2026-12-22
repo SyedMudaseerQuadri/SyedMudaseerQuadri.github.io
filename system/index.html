@@ -1053,6 +1053,29 @@
       raidMsg = "🎁 +35m added — sorry for the reward bugs. They're fixed.";
       save(); render(true);
     }
+    // One-off (2026-12-22): new deep skill "Video Editing & Design Thinking" from
+    // today; Marketing moves to the partial slot with its history; the old
+    // partial goes to Finished. Quests get their skill tags.
+    function focusSwapOnce() {
+      const F = "focus-swap-2026-12-22";
+      if (!S || !S.focus || !Array.isArray(S.fixes) || S.fixes.includes(F)) return;
+      S.fixes.push(F);
+      const today = focusToday(), old = S.focus.deep;
+      if (old && /marketing/i.test(old.name)) {
+        const part = S.focus.partial;
+        if (part) S.focus.past.unshift({ name: part.name, area: part.area, kind: "partial", perWeek: part.perWeek, minutes: part.minutes, hits: focusStats(part).hits, outcome: "stopped", at: today });
+        delete old.autoDay;
+        S.focus.partial = old;                       // same start, same days checked
+        S.focus.deep = { id: "f" + Date.now(), name: "Video Editing & Design Thinking", area: "", perWeek: 7, minutes: old.minutes || 0, start: today, end: focusEnd(today), days: {} };
+      }
+      [...S.dailies, ...S.tomorrow].forEach(d => {
+        if (/video\s*edit|design\s*thinking/i.test(d.name)) d.focus = "deep";
+        else if (/marketing/i.test(d.name)) d.focus = "partial";
+      });
+      ["deep", "partial"].forEach(k => { if (S.dailies.some(d => d.done && d.focus === k)) focusAutoMark(k); });
+      raidMsg = "🎯 Deep skill is now Video Editing & Design Thinking (fresh start). Marketing moved to Partial with its history.";
+      save(); render(true);
+    }
     // The streak moves at most once per System day. Clearing every daily credits
     // it; un-ticking one that day takes the credit back, so tick/untick/tick
     // can't farm it.
@@ -1201,10 +1224,33 @@
       if (S.pomo.active && !S.pomo.sets.some(s => s.id === S.pomo.active)) S.pomo.active = S.pomo.sets[0] ? S.pomo.sets[0].id : null;
     }
     function findQuest(id) { return S.dailies.find(x => x.id === id) || S.tomorrow.find(x => x.id === id); }
+    // A daily tagged Deep or Partial skill checks that skill off in the Focus tab
+    // when you tick it (at the skill's daily minutes). Unticking takes the mark
+    // back, unless you checked the day yourself or another tagged quest is done.
+    function focusTagBtn(d) {
+      const k = d.focus, sk = k && S.focus ? S.focus[k] : null;
+      const label = k === "deep" ? "🎯 Deep skill" : k === "partial" ? "🌗 Partial skill" : "＋ skill tag";
+      const tip = k ? (sk ? "Ticking this also checks off " + sk.name + " in Focus. Tap to change." : "No " + k + " skill set in Focus yet. Tap to change.") : "Tag as Deep or Partial skill: ticking it then checks that skill off in Focus";
+      return `<button title="${esc(tip)}" onclick="act.cycleFocusTag('${d.id}')" style="margin-top:6px;padding:2px 9px;font-size:11px;border-radius:999px;background:${k === "deep" ? "rgba(242,184,75,.14)" : k === "partial" ? "rgba(90,160,255,.14)" : "transparent"};border:1px solid ${k === "deep" ? "rgba(242,184,75,.5)" : k === "partial" ? "rgba(90,160,255,.5)" : "rgba(255,255,255,.14)"};color:${k === "deep" ? "var(--gold)" : k === "partial" ? "var(--blue)" : "var(--soft)"}">${label}${sk ? " · " + esc(sk.name) : ""}</button>`;
+    }
+    function focusAutoMark(kind) {
+      const sk = S.focus && S.focus[kind];
+      if (!sk) return;
+      const today = focusToday();
+      if (!(today in sk.days)) { sk.days[today] = sk.minutes || 0; sk.autoDay = today; }
+    }
+    function focusAutoUnmark(kind) {
+      const sk = S.focus && S.focus[kind];
+      if (!sk) return;
+      const today = focusToday();
+      if (sk.autoDay !== today || S.dailies.some(x => x.done && x.focus === kind)) return;
+      delete sk.days[today]; delete sk.autoDay;
+    }
     function pushDaily(q) {
       const id = Date.now() + "" + Math.floor(Math.random() * 1000);
       const task = { id: "d" + id, name: q.name, cat: q.cat, diff: q.diff, timers: q.timers || 0, done: false };
       if (q.subs && q.subs.length) task.subs = q.subs.map(x => ({ id: x.id, name: x.name, done: false }));
+      if (q.focus) task.focus = q.focus;
       S.dailies.push(task);
       if (task.timers > 0) {
         const bid = "ps" + id;
@@ -1472,6 +1518,7 @@
           S.anyToday = true; S.everActive = true;
           workDone();
           if (S.dailies.every(x => x.done)) creditStreak();
+          if (d.focus) focusAutoMark(d.focus);
           logTx("daily", "Daily done: " + d.name, { xp, min, cat: d.cat });
           if (d.rolled !== S.day) { d.rolled = S.day; rollCard("“" + d.name + "”"); }
         } else {
@@ -1480,6 +1527,7 @@
           S.catXp[d.cat] = Math.max(0, (S.catXp[d.cat] || 0) - (d.earned || 0));
           if (d.excused && S.dayOff !== S.day) S.cards.ex++;   // card comes back
           d.done = false; delete d.earned; delete d.earnedMin; delete d.excused;
+          if (d.focus) focusAutoUnmark(d.focus);
           uncreditStreak();
         }
         stampToday(); save(); render();
@@ -1532,6 +1580,14 @@
         if (S.dailies.length && S.dailies.every(x => x.done)) creditStreak();
         stampToday(); save(); render();
       },
+      cycleFocusTag(id) {
+        const d = findQuest(id); if (!d) return;
+        const order = [undefined, "deep", "partial"];
+        const next = order[(order.indexOf(d.focus) + 1) % 3];
+        if (next) d.focus = next; else delete d.focus;
+        if (d.done && next) focusAutoMark(next);
+        save(); render();
+      },
       lockDaily(id) {
         const d = S.dailies.find(x => x.id === id);
         if (!d || isLocked(d)) return;
@@ -1545,6 +1601,8 @@
         if (!n) return;
         const t = Math.max(0, Math.min(48, parseInt(document.getElementById("dt").value, 10) || 0));
         const q = { name: n, cat: document.getElementById("dc").value, diff: document.getElementById("dd").value, timers: t };
+        const fk = document.getElementById("df").value;
+        if (fk) q.focus = fk;
         if (later) {
           // planned for tomorrow: parked until the 8:40 AM reset moves it into dailies
           S.tomorrow.push(Object.assign({ id: "q" + Date.now() }, q));
@@ -2108,6 +2166,7 @@
         const sk = S.focus[kind];
         if (!sk) return;
         const today = focusToday();
+        delete sk.autoDay;
         if (today in sk.days) delete sk.days[today];
         else {
           const v = document.getElementById("fl-" + kind);
@@ -2317,6 +2376,7 @@
           ? `<div class="meta">${CATS[d.cat].icon} ${d.cat} · ${d.diff} · <b style="color:var(--gold)">⏱ ${d.timers} bucket${d.timers > 1 ? "s" : ""}</b></div>
         <div class="meta">+${fmtM(rateMin(d.diff) / d.timers)}m per bucket (${rateMin(d.diff)}m ÷ ${d.timers}) · +${rateXp(d.diff)} XP +${rateMin(d.diff)}m on finish → <b style="color:var(--gold)">+${dailyWorthXp(d)} XP · +${dailyWorth(d)}m total</b></div>`
           : `<div class="meta">${CATS[d.cat].icon} ${d.cat} · ${d.diff} · +${rateXp(d.diff)} XP · +${dailyWorth(d)}m game</div>`}
+        ${focusTagBtn(d)}
       </div>
       <div class="qacts">
       ${!d.done && cards.ex ? `<button class="del" title="Use an Exception Card — counts as done, pays nothing" style="font-size:15px" onclick="act.useCard('daily','${d.id}')">🃏</button>` : ""}
@@ -2348,6 +2408,11 @@
         <select id="dc">${Object.keys(CATS).map(c => `<option>${c}</option>`).join("")}</select>
         <select id="dd">${Object.keys(DIFF).map(d => `<option ${d === "Medium" ? "selected" : ""}>${d}</option>`).join("")}</select>
       </div>
+      <select id="df" title="Ticking a tagged quest also checks that skill off in the Focus tab">
+        <option value="">No skill tag</option>
+        <option value="deep">🎯 Deep skill${S.focus && S.focus.deep ? " · " + esc(S.focus.deep.name) : ""}</option>
+        <option value="partial">🌗 Partial skill${S.focus && S.focus.partial ? " · " + esc(S.focus.partial.name) : ""}</option>
+      </select>
       <div class="row">
         <input id="dt" type="number" min="0" placeholder="⏱ Buckets (optional)">
         <button class="gold" onclick="act.addDaily()">Add</button>
@@ -2761,6 +2826,7 @@
         if (await syncState() === false) throw new Error("retry");
         const got = await pullLogs();
         bonusOnce();
+        focusSwapOnce();
         await pushLogs();
         lastSync = new Date(); cloudMsg = "";
         if (got && S) loadWorkTotals();
