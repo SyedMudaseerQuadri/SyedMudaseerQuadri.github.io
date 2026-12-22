@@ -1993,7 +1993,33 @@
       const cw = st.cur ? st.cur.h : 0, todayVal = sk.days[focusToday()];
       const cadence = sk.perWeek === 7 ? "every day" : sk.perWeek + "× a week";
       const need = sk.minutes ? " · " + sk.minutes + " min+ each day" : "";
-      const cells = st.weeks.map((w, i) => `<div title="Week ${i + 1} · ${w.h} day${w.h === 1 ? "" : "s"} checked" style="aspect-ratio:1;border-radius:4px;border:1px solid ${w.status === "now" ? "var(--gold)" : "transparent"};background:${w.status === "hit" ? "var(--gold)" : w.status === "miss" ? "rgba(255,90,78,.45)" : w.status === "now" ? "rgba(242,184,75,.12)" : "rgba(255,255,255,.06)"}"></div>`).join("");
+      // Day-by-day view: one row per week, a tick for each day.
+      const tday = focusToday(), need0 = sk.minutes || 0;
+      const dayOk = k => k in sk.days && sk.days[k] >= need0;
+      const dayCell = k => {
+        const v = sk.days[k];
+        let bg = "rgba(255,255,255,.05)", fg = "var(--soft)", bd = "transparent", mark = "", tip = "coming up";
+        if (k < sk.start) { bg = "transparent"; tip = "before the start"; }
+        else if (dayOk(k)) { bg = "var(--gold)"; fg = "#1a1206"; mark = "✓"; tip = "done" + (v ? " · " + v + " min" : ""); }
+        else if (k in sk.days) { bg = "rgba(242,184,75,.22)"; fg = "var(--gold)"; mark = "½"; tip = "only " + v + " min (need " + need0 + ")"; }
+        else if (k < tday) { bg = "rgba(255,90,78,.30)"; fg = "#ffb3ab"; mark = "✗"; tip = "missed"; }
+        else if (k === tday) { bd = "var(--gold)"; tip = "today, not done yet"; }
+        return `<div title="${k} · ${tip}" style="height:22px;border-radius:5px;border:1px solid ${bd};background:${bg};color:${fg};font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center">${mark}</div>`;
+      };
+      const fmtD = k => keyDate(k).toLocaleDateString("en", { month: "short", day: "numeric" });
+      const started = st.weeks.map((w, i) => ({ ...w, n: i + 1 })).filter(w => w.status !== "future").reverse();
+      let doneDays = 0;
+      st.weeks.forEach(w => { for (let i = 0; i < 7; i++) { const k = addDays(w.ws, i); if (k >= sk.start && k <= tday && dayOk(k)) doneDays++; } });
+      const pastDays = Math.max(1, Math.round((keyDate(tday) - keyDate(sk.start)) / 86400000) + 1);
+      const weekRow = w => `<div style="display:grid;grid-template-columns:58px repeat(7,1fr) 30px;gap:4px;align-items:center">
+          <div class="meta" style="font-size:11px;line-height:1.2"><b style="color:var(--washi)">Wk ${w.n}</b><br>${fmtD(w.ws)}</div>
+          ${[0, 1, 2, 3, 4, 5, 6].map(i => dayCell(addDays(w.ws, i))).join("")}
+          <div style="font-size:11.5px;text-align:right;color:${w.hit ? "var(--gold)" : "var(--soft)"}">${w.h}/${sk.perWeek}</div>
+        </div>`;
+      const head = `<div style="display:grid;grid-template-columns:58px repeat(7,1fr) 30px;gap:4px" class="meta">
+          <div></div>${["M", "T", "W", "T", "F", "S", "S"].map(d => `<div style="text-align:center;font-size:10.5px">${d}</div>`).join("")}<div></div></div>`;
+      const recent = started.slice(0, 4).map(weekRow).join(""), older = started.slice(4).map(weekRow).join("");
+      const cells = head + recent + (older ? `<details><summary class="meta" style="cursor:pointer;margin-top:4px">Older weeks (${started.length - 4})</summary><div class="col" style="gap:4px;margin-top:6px">${older}</div></details>` : "");
       return `<div class="card col" style="gap:9px;border-left:3px solid ${kind === "deep" ? "var(--gold)" : "var(--blue)"}">
         <div style="display:flex;align-items:center;gap:8px">
           <div style="flex:1;min-width:0"><div style="font-weight:600;overflow-wrap:anywhere">${esc(sk.name)} <span class="badge" style="background:#1E2433;color:var(--soft)">${kind === "deep" ? "DEEP" : "PARTIAL"}</span></div>
@@ -2003,9 +2029,10 @@
             ? `<span class="badge" title="You can change this after ${sk.end}" style="background:#2A1A12;color:var(--gold)">🔒 locked until ${sk.end}</span>`
             : `<button class="del" title="Stop (it's kept under Finished)" onclick="act.focusStop('${kind}')">✕</button>`}
         </div>
-        <div class="track"><div class="fill" style="width:${pct}%"></div></div>
-        <div class="meta"><b style="color:var(--washi)">${st.hits}</b> of ${FOCUS_WEEKS} weeks hit · this week <b style="color:var(--washi)">${cw}/${sk.perWeek}</b></div>
-        <div style="display:grid;grid-template-columns:repeat(13,1fr);gap:4px">${cells}</div>
+        <div class="meta">Week <b style="color:var(--washi)">${started.length ? started[0].n : 1}</b> of ${FOCUS_WEEKS} · <b style="color:var(--washi)">${doneDays}</b> of ${pastDays} days done so far · this week <b style="color:var(--washi)">${cw}/${sk.perWeek}</b></div>
+        <div class="track"><div class="fill" style="width:${Math.min(100, Math.round(doneDays / pastDays * 100))}%"></div></div>
+        <div class="col" style="gap:4px">${cells}</div>
+        <div class="meta" style="font-size:11px">✓ done · ✗ missed · ½ under ${need0 ? need0 + " min" : "the minutes"} · full weeks so far: <b style="color:var(--washi)">${st.hits}</b></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           ${sk.minutes ? `<input id="fl-${kind}" type="number" min="0" value="${todayVal != null ? todayVal : sk.minutes}" placeholder="Minutes" style="max-width:120px">` : ""}
           <button class="gold" onclick="act.focusCheck('${kind}')">${st.checkedToday ? "Undo today ✓" : "Mark today done"}</button>
@@ -2731,7 +2758,7 @@
       const started = Date.now();
       let ok = false;
       try {
-        await syncState();
+        if (await syncState() === false) throw new Error("retry");
         const got = await pullLogs();
         bonusOnce();
         await pushLogs();
@@ -2739,6 +2766,7 @@
         if (got && S) loadWorkTotals();
         ok = true;
       } catch (e) {
+        if (e && e.message === "retry") syncAgain = true; else
         cloudMsg = navigator.onLine ? "⚠ Sync failed: " + (e.message || e) : "Offline — changes will sync when you're back online.";
       }
       syncing = false;
@@ -2748,6 +2776,65 @@
       if (ok) { lastSyncTry = started; checkRollover(); }
       if (S) refreshCloudCard();
       if (syncAgain) { syncAgain = false; sync(); }
+    }
+    // ---- Two devices changed things between syncs: merge, don't overwrite ----
+    // SYNC_BASE keeps the copy both devices last agreed on. Each field is compared
+    // with it: a change made on only one side wins; ticks, habits, marks, etc. made
+    // on different devices are all kept; lists merge item by item (by id); minute,
+    // XP and money totals add both sides' changes. Only when both devices changed
+    // the very same field does the newer device win that one field.
+    const SYNC_BASE = "lifesys-sync-base";
+    const ADDITIVE = /^(xp|bank|bankStart|earnings|usedToday|phoneToday|catXp\.[^.]+|pipe\.[^.]+)$/;
+    function getBase() { try { return JSON.parse(lsGet(SYNC_BASE) || "null"); } catch (e) { return null; } }
+    function setBase(st) { lsSet(SYNC_BASE, JSON.stringify(st)); }
+    function jeq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+    function isObj(x) { return x !== null && typeof x === "object" && !Array.isArray(x); }
+    function merge3(base, mine, theirs, mineNewer, path) {
+      if (jeq(mine, theirs)) return mine;
+      if (jeq(base, mine)) return theirs;
+      if (jeq(base, theirs)) return mine;
+      if (typeof mine === "number" && typeof theirs === "number" && typeof base === "number" && ADDITIVE.test(path)) return mine + theirs - base;
+      if (Array.isArray(mine) && Array.isArray(theirs)) return mergeList(Array.isArray(base) ? base : [], mine, theirs, mineNewer, path);
+      if (isObj(mine) && isObj(theirs)) {
+        const b = isObj(base) ? base : {}, out = {};
+        for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
+          const p = path ? path + "." + k : k;
+          if (k in mine && k in theirs) out[k] = merge3(b[k], mine[k], theirs[k], mineNewer, p);
+          else if (k in mine) { if (!(k in b) || !jeq(b[k], mine[k])) out[k] = mine[k]; }       // they removed it: gone unless we changed it
+          else if (!(k in b) || !jeq(b[k], theirs[k])) out[k] = theirs[k];
+        }
+        return out;
+      }
+      return mineNewer ? mine : theirs;
+    }
+    function mergeList(base, mine, theirs, mineNewer, path) {
+      const key = x => isObj(x) && x.id != null ? "id:" + x.id : "j:" + JSON.stringify(x);
+      const B = new Map(base.map(x => [key(x), x])), T = new Map(theirs.map(x => [key(x), x])), M = new Set(mine.map(key));
+      const out = [];
+      for (const x of mine) {
+        const k = key(x);
+        if (T.has(k)) out.push(merge3(B.get(k), x, T.get(k), mineNewer, path + "[]"));
+        else if (!B.has(k) || !jeq(B.get(k), x)) out.push(x);
+      }
+      for (const x of theirs) {
+        const k = key(x);
+        if (!M.has(k) && (!B.has(k) || !jeq(B.get(k), x))) out.push(x);
+      }
+      return out;
+    }
+    // Write to the cloud only if nobody else wrote since we read it (rrev).
+    // false = another device got there first; the caller syncs again.
+    async function writeCloud(st, remote) {
+      const at = new Date().toISOString();
+      if (!remote || !remote._rev) {
+        const r = await sb.from("system_state").upsert({ user_id: cloudUser.id, state: st, updated_at: at });
+        if (r.error) throw r.error;
+        return true;
+      }
+      const r = await sb.from("system_state").update({ state: st, updated_at: at })
+        .eq("user_id", cloudUser.id).eq("state->>_rev", String(remote._rev)).select("user_id");
+      if (r.error) throw r.error;
+      return !!(r.data && r.data.length);
     }
     async function syncState() {
       const { data, error } = await sb.from("system_state").select("state").maybeSingle();
@@ -2763,18 +2850,35 @@
             "This device: " + (local.xp || 0) + " XP, last changed " + new Date(lrev).toLocaleString() + ".\n\n" +
             "OK = load the cloud save on this device (this device's data is replaced)\n" +
             "Cancel = keep this device's data and upload it to the cloud");
-        } else take = !(lrev > synced && lrev > rrev);   // keep ours only if we changed it, and later
+        } else if (lrev > synced && local) {
+          // Both sides changed. Merge field by field when we know the common base
+          // and neither device rolled the day since (a day change rewrites too much).
+          const base = getBase();
+          if (base && base._rev === synced && base.day === local.day && base.day === remote.day) {
+            const merged = merge3(base, local, remote, lrev > rrev, "");
+            merged._rev = Math.max(Date.now(), lrev + 1, rrev + 1);
+            if (!(await writeCloud(merged, remote))) return false;
+            // A change made on this device while we were merging is merged on top.
+            const now = localState();
+            let fin = merged;
+            if (now && now._rev !== lrev) { fin = merge3(local, now, merged, true, ""); fin._rev = Date.now() + 1; }
+            lsSet(KEY, JSON.stringify(fin)); lsSet(SYNC_REV, String(merged._rev)); setBase(merged);
+            if (S) { load(); render(true); }
+            if (fin !== merged) schedulePush();
+            return;
+          }
+          take = !(lrev > rrev);   // no base to merge against: the newer copy wins
+        } else take = true;
       }
       if (take) {
-        lsSet(KEY, JSON.stringify(remote)); lsSet(SYNC_REV, String(rrev));
+        lsSet(KEY, JSON.stringify(remote)); lsSet(SYNC_REV, String(rrev)); setBase(remote);
         if (S) { load(); render(true); }
         return;
       }
       if (local && (rrev < 0 || lrev > synced || first)) {
-        const r = await sb.from("system_state").upsert({ user_id: cloudUser.id, state: local, updated_at: new Date().toISOString() });
-        if (r.error) throw r.error;
-        lsSet(SYNC_REV, String(lrev));
-      }
+        if (!(await writeCloud(local, remote))) return false;
+        lsSet(SYNC_REV, String(lrev)); setBase(local);
+      } else if (local && lrev === synced && !getBase()) setBase(local);
     }
     async function pullLogs() {
       let cur = +lsGet(LOG_CURSOR) || 0, got = 0;
@@ -2867,7 +2971,7 @@
       if (navigator.onLine && sb) {
         syncing = true; deferReset = true;
         let done = false;
-        const first = syncState().then(() => { done = true; }, () => { }).finally(() => {
+        const first = syncState().then(r => { done = r !== false; }, () => { }).finally(() => {
           syncing = false; deferReset = false;
           if (S) { if (done) checkRollover(); else { load(); render(true); } }
           if (cloudUser) sync();
@@ -2879,7 +2983,7 @@
     }
     // Erase every trace of the System from this browser.
     async function wipeDevice() {
-      [KEY, SYNC_REV, LOG_CURSOR].forEach(k => { try { localStorage.removeItem(k); } catch (e) { } });
+      [KEY, SYNC_REV, LOG_CURSOR, SYNC_BASE].forEach(k => { try { localStorage.removeItem(k); } catch (e) { } });
       if (db) { try { db.close(); } catch (e) { } db = null; }
       await new Promise(res => { const q = indexedDB.deleteDatabase("lifesys-db"); q.onsuccess = res; q.onerror = res; q.onblocked = res; });
     }
