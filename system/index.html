@@ -721,6 +721,7 @@
 
     // ================= STATE =================
     let subOpen = {};
+    let deferReset = false;   // true while the first cloud pull is still in flight (see enterApp)
     let S = null, tab = "quests", rolling = false, lootMsg = null, raidTimer = null, raidMsg = "", pomoTimer = null, pomoMsg = "", dbMsg = "", calMonth = 0, lockMsg = "", wipeArmed = false;
     const KEY = "lifesys-local-v2";
     // Which device started a running timer. The device that started it gets the
@@ -867,7 +868,8 @@
         // only real game/phone spending counts as "spent"
         if (t.xp) xpBy[k] = (xpBy[k] || 0) + t.xp;
         if (t.type === "spend") { if (t.min) spendBy[k] = (spendBy[k] || 0) - t.min; }
-        else if (t.min) earnBy[k] = (earnBy[k] || 0) + t.min;
+        // penalties, refunds and manual adjustments move the bank but aren't earnings
+        else if (t.min && t.type !== "penalty" && t.type !== "refund" && t.type !== "adjust") earnBy[k] = (earnBy[k] || 0) + t.min;
       });
       for (const mp of [xpBy, earnBy]) for (const k in mp) mp[k] = Math.max(0, mp[k]);
       // A cycle is a bucket of real work, not a session: one unbroken 3-hour
@@ -1035,34 +1037,20 @@
     // work was credited to the old day, and the following reload then charged
     // that next day as missed. Re-run the reset whenever the System day changes.
     function checkRollover() { if (S && S.day !== sysDay()) { load(); render(true); } }
-    // One-off refund of every missed-day penalty charged so far: they came from
-    // the overnight-tab bug above. Runs inside sync(), right after the cloud log
-    // is pulled, so penalties logged on every device are counted. The flag is set
-    // before anything else so it can never pay twice. bankStart moves with the
-    // bank so the refund doesn't count as today's earnings.
-    async function refundBugPenalties() {
-      if (!S || !Array.isArray(S.fixes) || S.fixes.includes("refund-penalties-2026-12-02")) return;
-      S.fixes.push("refund-penalties-2026-12-02");
-      const tx = await dbGetAll("transactions");
-      const back = tx.filter(t => t.type === "penalty" && t.min < 0).reduce((a, t) => a - t.min, 0);
-      if (back > 0) {
-        S.bank += back; S.bankStart = (S.bankStart || 0) + back; S.debtMsg = "";
-        logTx("refund", "Refund: missed-day penalties from the overnight bug", { min: back });
-        raidMsg = "↩️ Refunded " + back + "m — the missed-day penalties the bug charged you.";
-      }
-      save(); render(true);
-    }
-    // One-off: the refund above paid back every penalty, real absences included
-    // (~1,026m). On request, the bank is set to exactly 240m instead. Runs after
-    // the refund in the same sync, so the refund can never land on top of it.
-    // bankStart shifts by the same amount so today's earnings aren't distorted.
-    function setBankOnce() {
-      if (!S || !Array.isArray(S.fixes) || S.fixes.includes("bank-240-2026-12-02")) return;
-      S.fixes.push("bank-240-2026-12-02");
-      const diff = 240 - S.bank;
-      S.bank = 240; S.bankStart = (S.bankStart || 0) + diff; S.debtMsg = "";
-      logTx("adjust", "Bank set to 240m (refund trimmed)", { min: diff });
-      raidMsg = "Bank set to 240m.";
+    // One-off: +35 min compensation for the reward bugs fixed on 2026-12-22
+    // (false missed days, Fatigue that never cleared). The earlier one-off bank
+    // fixes (zero / refund / set to 240) did their job and were removed: a device
+    // that hadn't synced since could have re-applied them to an old copy.
+    // Runs inside sync() only after a successful cloud pull, so a stale device
+    // takes the cloud's flagged state first. The flag lands with the money in a
+    // single save; the fixed cid keeps the log to one row across devices.
+    function bonusOnce() {
+      const F = "bonus-35-2026-12-22";
+      if (!S || !Array.isArray(S.fixes) || S.fixes.includes(F)) return;
+      S.fixes.push(F);
+      S.bank += 35; S.bankStart = (S.bankStart || 0) + 35;   // not counted as today's earnings
+      logTx("adjust", "+35m compensation for the reward bugs", { min: 35, cid: "tx-fix-" + F });
+      raidMsg = "🎁 +35m added — sorry for the reward bugs. They're fixed.";
       save(); render(true);
     }
     // The streak moves at most once per System day. Clearing every daily credits
@@ -1120,18 +1108,30 @@
       S.dailies.forEach(d => { if (d.timers == null) d.timers = 0; });
       delete S.challenges; delete S.syncNudge;   // retired features
       if (S.fatigued && !S.everActive) S.fatigued = false;
+      if (S.raidStart) { S.raidStart = null; S.raidDev = null; }   // raids retired: drop any one left running
       if (S.bankStart == null) S.bankStart = S.bank;
       if (!Array.isArray(S.earnHist)) S.earnHist = [];
       if (!S.cards) S.cards = { ex: 0, sup: 0 };   // heal saves wrongly fatigued before first use
       // --- daily reset (at 8:40 AM, not midnight) ---
       const today = sysDay();
-      if (S.day !== today) {
-        const gap = Math.round((new Date(today) - new Date(S.day)) / 86400000);
-        // Yesterday counts if every daily got done — whether or not the chest was
-        // opened. Saves from before streakDay fall back to the dailies themselves.
-        const cleared = S.streakDay != null ? S.streakDay === S.day
-          : S.chestOpened || (S.dailies.length > 0 && S.dailies.every(d => d.done));
-        const missed = cleared ? gap - 1 : gap;
+      const gap = Math.round((new Date(today) - new Date(S.day)) / 86400000);
+      if (S.day !== today && !deferReset && gap > 0) {   // gap <= 0: device clock went back — don't reset
+        // Two separate questions about the last played day:
+        //  · cleared — every daily done (or a 👑 day off): keeps the STREAK going.
+        //  · played  — you did anything at all that day: no minute penalty and no
+        //    Fatigue. Leaving one daily unticked used to be charged as a whole
+        //    missed day (half a day's minutes + Fatigue) even on full work days.
+        // Saves from before streakDay fall back to the dailies themselves.
+        const dayOff = S.dayOff === S.day;
+        const cleared = dayOff || (S.streakDay != null ? S.streakDay === S.day
+          : S.chestOpened || (S.dailies.length > 0 && S.dailies.every(d => d.done)))
+          || (S.dailies.length === 0 && S.anyToday);
+        const played = dayOff || S.anyToday === true;
+        const missed = cleared ? gap - 1 : gap;       // days that break the streak
+        const idle = played ? gap - 1 : gap;          // days with no activity at all
+        // Price a missed day BEFORE adding yesterday to the history, so the charge
+        // matches the number the Rewards card showed all day.
+        const perDay = missPenalty();
         // What the last played day earned: bank growth plus what was spent from it.
         if (S.bankStart != null) {
           const earned = Math.round(S.bank - S.bankStart + (S.usedToday || 0) + (S.phoneToday || 0));
@@ -1139,16 +1139,18 @@
         }
         let shielded = false;
         if (missed > 0) { if (S.shields > 0) { S.shields--; shielded = true; } else S.streak = 0; }
-        // A shield covers one missed day's penalty too; every other missed day is charged.
-        const charged = Math.max(0, missed - (shielded ? 1 : 0));
+        // Only idle days cost minutes; a shield covers one of them too.
+        const charged = Math.max(0, idle - (shielded ? 1 : 0));
         if (charged > 0) {
-          const per = missPenalty(), cut = per * charged;
+          const per = perDay, cut = per * charged;
           S.bank -= cut;
           S.debtMsg = "💸 Missed " + charged + " day" + (charged > 1 ? "s" : "") + " — −" + cut + "m (" + per + "m each, half a normal day)." +
             (S.bank < 0 ? " You're " + (-S.bank) + "m in debt: no game or phone time until you earn it back." : "");
-          logTx("penalty", "Missed " + charged + " day" + (charged > 1 ? "s" : "") + " (" + per + "m each)", { min: -cut });
+          // fixed cid: two devices rolling the same day log ONE penalty row, not two
+          logTx("penalty", "Missed " + charged + " day" + (charged > 1 ? "s" : "") + " (" + per + "m each)", { min: -cut, cid: "tx-miss-" + S.day });
         } else S.debtMsg = "";
-        S.fatigued = S.everActive === true && !S.anyToday;   // fatigue only after you've actually used the System
+        // Fatigue only after a day you didn't show up at all (and no shield used)
+        S.fatigued = S.everActive === true && !played && !shielded;
         S.day = today; S.dailies.forEach(d => { d.done = false; delete d.earned; delete d.earnedMin; (d.subs || []).forEach(x => { x.done = false; }); });
         S.habits.forEach(h => { h.done = false; delete h.earned; delete h.earnedMin; delete h.excused; });
         S.dailies.forEach(d => { delete d.excused; });
@@ -1171,12 +1173,6 @@
       if (!S.fixes.includes("fatigue-2026-11-19")) {
         S.fatigued = false;
         S.fixes.push("fatigue-2026-11-19");
-        setTimeout(save, 0);
-      }
-      // One-off: reward time set to 0 on request (also clears any missed-day debt).
-      if (!S.fixes.includes("bank-zero-2026-12-02")) {
-        S.bank = 0; S.bankStart = 0; S.debtMsg = "";
-        S.fixes.push("bank-zero-2026-12-02");
         setTimeout(save, 0);
       }
       // --- weekly reset (Monday 8:40 AM) ---
@@ -1246,6 +1242,12 @@
     function fmtH(min) { return (min / 60).toFixed(min % 60 ? 1 : 0) + "h"; }
     function fmtClock(ms) { const s = Math.max(0, Math.ceil(ms / 1000)); return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"); }
     function clearFatigueByEditing() { if (S.fatigued) { S.fatigued = false; raidMsg = "😮‍💨 Fatigue cleared — full rewards restored."; } }
+    // Anything you do that day counts as showing up (no Fatigue tomorrow).
+    // Real work — any daily, habit, weekly, boss or focus session — also lifts
+    // today's Fatigue. It used to take an Editing daily or a raid, so on days
+    // without one the halving never ended.
+    function markActive() { S.anyToday = true; S.everActive = true; }
+    function workDone() { markActive(); clearFatigueByEditing(); }
     // One "rate" = the task's difficulty payout, in XP and in game minutes.
     function rateXp(diff) { return Math.round(DIFF[diff].xp * streakMult()); }
     function rateMin(diff) { return Math.round(DIFF[diff].min * rewardFactor()); }
@@ -1273,28 +1275,6 @@
       render();
     }
 
-    function finishRaidCore() {
-      const rcid = S.raidStart ? "tx-raid-" + S.raidStart : undefined;
-      S.raidStart = null; S.raidDev = null; S.raidToday = true; S.anyToday = true; S.everActive = true;
-      const mult = streakMult();
-      const d = S.dailies.find(x => x.cat === "Editing" && !x.done);
-      if (d) {
-        const xp = rateXp(d.diff), min = dailyCheckMin(d);
-        d.done = true; d.earned = xp; d.earnedMin = min;
-        S.xp += xp; S.bank += min; S.catXp.Editing = (S.catXp.Editing || 0) + xp;
-        if (S.dailies.every(x => x.done)) creditStreak();
-        raidMsg = "⚔️ RAID CLEARED — editing daily auto-completed. +" + xp + " XP, +" + min + "m game time.";
-        logTx("raid", "Raid cleared: " + d.name, { xp, min, cat: "Editing", cid: rcid });
-      } else {
-        const xp = Math.round(50 * mult), min = Math.round(25 * rewardFactor());
-        S.xp += xp; S.bank += min; S.catXp.Editing = (S.catXp.Editing || 0) + xp;
-        raidMsg = "⚔️ RAID CLEARED — +" + xp + " XP, +" + min + "m game time.";
-        logTx("raid", "Raid cleared", { xp, min, cat: "Editing", cid: rcid });
-      }
-      clearFatigueByEditing();
-      stampToday();
-    }
-
     function finishPomoCore(autoBreak, workedMin) {
       const P = S.pomo;
       const flowStartedAt = P.flowStart;
@@ -1312,7 +1292,7 @@
         const cyc = fill * mult;
 
         P.cycles = Math.round(((P.cycles || 0) + fill) * 1000) / 1000;
-        S.anyToday = true; S.everActive = true;
+        markActive();   // fatigue lifts after this session is paid (workDone below)
 
         // The active set is the target even when it is already full — it grows to
         // hold the overtime. Only when nothing is attached do we fall back to any
@@ -1353,6 +1333,7 @@
         const bonus = Math.max(1, Math.round(payMin * mult));
         const xpGain = Math.max(1, Math.round(payXp * mult));
         S.bank += bonus; S.xp += xpGain; S.catXp[cat] = (S.catXp[cat] || 0) + xpGain;
+        workDone();
 
         const modeTag = P.mode === "flowtime" ? "Flow session (" + worked + "m)" : "Pomodoro cycle";
         const pay = "+" + xpGain + " XP, +" + bonus + "m game time";
@@ -1407,6 +1388,7 @@
         q.done = true; q.excused = true; q.earned = 0; q.earnedMin = 0;
         (q.subs || []).forEach(x => { x.done = true; });
         if (kind !== "habit" && S.dailies.every(x => x.done)) creditStreak();
+        markActive();
         cardMsg = "🃏 Exception used — “" + q.name + "” is excused for today. Untick it to get the card back.";
         logTx("card", "Exception Card used on " + q.name);
         stampToday(); save(); render();
@@ -1417,6 +1399,7 @@
         S.cards.sup--; S.dayOff = S.day;
         S.dailies.concat(S.habits).forEach(q => { if (!q.done) { q.done = true; q.excused = true; q.earned = 0; q.earnedMin = 0; (q.subs || []).forEach(x => { x.done = true; }); } });
         if (S.dailies.length) creditStreak();
+        markActive();   // the card promises no penalty and no Fatigue tomorrow
         cardMsg = "👑 Day off. Everything today is excused — streak safe, no missed-day penalty. Rest well.";
         logTx("card", "Super Exception Card used — day off");
         stampToday(); save(); render();
@@ -1430,7 +1413,7 @@
           const min = Math.round(HABIT_MIN * rewardFactor());
           h.done = true; h.earned = xp; h.earnedMin = min;
           S.xp += xp; S.bank += min; S.catXp[h.cat] = (S.catXp[h.cat] || 0) + xp;
-          S.anyToday = true; S.everActive = true;
+          workDone();
           logTx("habit", "Habit done: " + h.name, { xp, min, cat: h.cat });
           if (h.rolled !== S.day) { h.rolled = S.day; rollCard("“" + h.name + "”"); }
         } else {
@@ -1466,6 +1449,7 @@
         if (d.done) bankCredit("daily");   // keep the credit on the list it is leaving
         S.dailies = S.dailies.filter(x => x.id !== id); dropSetsOf(id);
         S.habits.push(Object.assign({ id: "h" + Date.now(), name: d.name, cat: d.cat, done: !!d.done }, d.done ? { earned: d.earned, earnedMin: d.earnedMin } : {}));
+        if (S.dailies.length && S.dailies.every(x => x.done)) creditStreak();
         logTx("task", "Moved to habits: " + d.name);
         stampToday(); save(); render();
       },
@@ -1486,7 +1470,7 @@
           d.done = true; d.earned = xp; d.earnedMin = min;
           S.xp += xp; S.bank += min; S.catXp[d.cat] = (S.catXp[d.cat] || 0) + xp;
           S.anyToday = true; S.everActive = true;
-          if (d.cat === "Editing") clearFatigueByEditing();
+          workDone();
           if (S.dailies.every(x => x.done)) creditStreak();
           logTx("daily", "Daily done: " + d.name, { xp, min, cat: d.cat });
           if (d.rolled !== S.day) { d.rolled = S.day; rollCard("“" + d.name + "”"); }
@@ -1543,7 +1527,10 @@
         if (isLocked(d)) return refuse(d, d.name);
         logTx("task", "Task deleted: " + d.name + (d.done ? " (completed \u2014 progress kept)" : ""));
         if (d.done) bankCredit("daily");
-        S.dailies = S.dailies.filter(x => x.id !== id); dropSetsOf(id); stampToday(); save(); render();
+        S.dailies = S.dailies.filter(x => x.id !== id); dropSetsOf(id);
+        // deleting the last open daily leaves every remaining one done: that's a cleared day
+        if (S.dailies.length && S.dailies.every(x => x.done)) creditStreak();
+        stampToday(); save(); render();
       },
       lockDaily(id) {
         const d = S.dailies.find(x => x.id === id);
@@ -1604,6 +1591,7 @@
           w.done = true; w.earned = xp; w.earnedMin = min;
           S.xp += xp; S.bank += min; S.catXp[w.cat] = (S.catXp[w.cat] || 0) + xp;
           logTx("weekly", "Weekly done: " + w.title, { xp, min, cat: w.cat });
+          workDone();
           if (w.rolled !== S.weekStart) { w.rolled = S.weekStart; rollCard("“" + w.title + "”"); }
         } else {
           logTx("weekly", "Weekly undone: " + w.title, { xp: -(w.earned || 0), min: -(w.earnedMin || 0), cat: w.cat });
@@ -1620,6 +1608,7 @@
         b.done = true; S.xp += b.xp; S.bank += min;
         S.catXp.Work = (S.catXp.Work || 0) + b.xp;
         logTx("boss", "Boss slain: " + b.title, { xp: b.xp, min });
+        workDone();
         save(); render();
       },
       addEarn() {
@@ -1628,6 +1617,7 @@
         S.earnings = +(S.earnings + v).toFixed(2);
         S.xp += Math.round(v); S.catXp.Work = (S.catXp.Work || 0) + Math.round(v);
         logTx("earning", "Income logged", { amount: v, xp: Math.round(v) });
+        markActive();
         save(); render();
       },
       logGame() {
@@ -1652,16 +1642,15 @@
         S.pipe[k] = Math.max(0, (S.pipe[k] || 0) + delta);
         save(); render();
       },
-      startRaid() { if (S.raidStart) return; raidMsg = ""; S.raidStart = Date.now(); S.raidDev = DEVICE; save(); render(); },
-      abandonRaid() { S.raidStart = null; raidMsg = "Raid abandoned. No loot for cowards — try again."; save(); render(); },
-      finishRaid() { finishRaidCore(); save(); render(); },
       openChest() {
         if (rolling || S.chestOpened || !S.dailies.length || !S.dailies.every(d => d.done)) return;
         rolling = true; lootMsg = null; render();
         setTimeout(() => {
+          // log what the loot actually paid, so stats and the bank agree
+          const b0 = S.bank, x0 = S.xp;
           const l = rollLoot(); S.chestOpened = true; l.apply(S);
-          lootMsg = l.label; rolling = false;
-          logTx("loot", "Chest: " + l.label);
+          lootMsg = l.label; rolling = false; markActive();
+          logTx("loot", "Chest: " + l.label, { min: S.bank - b0, xp: S.xp - x0 });
           rollCard("the Loot Chest");
           save(); render();
         }, 2200);
@@ -1892,18 +1881,6 @@
 
     // ================= RENDER =================
     function ensureTick() {
-      if (S.raidStart && !raidTimer) {
-        raidTimer = setInterval(() => {
-          if (!S.raidStart) { clearInterval(raidTimer); raidTimer = null; return; }
-          const rem = RAID_MIN * 60000 - (Date.now() - S.raidStart);
-          if (rem <= 0) {
-            if (!timerMayFinish(S.raidDev, S.raidStart + RAID_MIN * 60000)) return;
-            clearInterval(raidTimer); raidTimer = null; finishRaidCore(); save(); render(true);
-          }
-          else { const el = document.getElementById("raidclock"); if (el) el.textContent = fmtClock(rem); }
-        }, 1000);
-      }
-      if (!S.raidStart && raidTimer) { clearInterval(raidTimer); raidTimer = null; }
       if ((S.pomo.endsAt || S.pomo.flowStart) && !pomoTimer) {
         pomoTimer = setInterval(() => {
           const P2 = S.pomo;
@@ -2256,8 +2233,7 @@
       const bigSlain = S.bosses.filter(b => b.done && b.big).length;
       const smallSlain = S.bosses.filter(b => b.done && !b.big).length;
       const wonTotal = S.clients.filter(c => c.status === "Deal" || c.status === "Repeat").reduce((a, c) => a + (+c.value || 0), 0);
-      const fatigueBanner = S.fatigued ? '<div class="banner" style="background:#241717;border-color:#4A2E2E;color:#D6B8B8">😮‍💨 <b>FATIGUED</b> — you missed a full day. All reward minutes are halved until you complete one editing session (daily or raid).</div>' : "";
-      const raidActive = !!S.raidStart;
+      const fatigueBanner = S.fatigued ? '<div class="banner" style="background:#241717;border-color:#4A2E2E;color:#D6B8B8">😮‍💨 <b>FATIGUED</b> — you did nothing yesterday. Reward minutes are halved until you finish any daily, habit, weekly or focus session.</div>' : "";
       const debtBanner = S.debtMsg ? `<div class="banner" style="background:#2A1414;border-color:#5A2A2A;color:#F0B4AC">${esc(S.debtMsg)} <button class="del" style="float:right" onclick="act.dismissDebt()">✕</button></div>` : "";
       const lockBanner = lockMsg ? `<div class="banner" style="background:#241E12;border-color:#4A3A1E;color:var(--gold)">${esc(lockMsg)}</div>` : "";
 
@@ -2274,16 +2250,7 @@
         : cards.sup ? `<button class="ghost" style="border-color:var(--violet);color:var(--violet)" onclick="if(confirm('Use your Super Exception Card? Every open daily and habit today will be excused.'))act.useSuper()">👑 Use Super Exception — take today off</button>` : ""}
     </div>`;
       const qBody = debtBanner + fatigueBanner + lockBanner + cardPanel
-        + `<div class="raid">
-      <div class="section" style="margin-top:0">⚔️ DEEP RAID — ${RAID_MIN} MIN</div>
-      ${raidActive
-          ? `<div class="raidclock" id="raidclock">${fmtClock(RAID_MIN * 60000 - (Date.now() - S.raidStart))}</div>
-          <div class="meta" style="margin:6px 0 10px">Locked in. When this hits zero your editing daily auto-completes.</div>
-          <button class="ghost" onclick="act.abandonRaid()">Abandon raid</button>`
-          : `<div class="meta" style="margin-bottom:10px">One button between you and the timeline. Start it, edit until zero — the System does the rest.</div>
-          <button class="gold" onclick="act.startRaid()">START RAID</button>`}
-      ${raidMsg ? `<div style="color:var(--gold);font-weight:600;font-size:13px;margin-top:10px">${esc(raidMsg)}</div>` : ""}
-    </div>`
+        + (raidMsg ? `<div class="banner" style="background:#241E12;border-color:#4A3A1E;color:var(--gold)">${esc(raidMsg)}</div>` : "")
         + `<div class="section" style="margin-top:16px">🪷 HABIT QUESTS <span class="meta">· ${habitDone}/${S.habits.length} · +${HABIT_MIN}m each</span></div>
     <div class="hint">The small non-negotiables — brush, bathe, read, stretch. Every habit ticked is <b style="color:var(--gold)">+${HABIT_MIN} min game time</b> and +${HABIT_XP} XP. Tick <b>at least one</b> (plus ${Math.round(CROSS_PCT * 100)}% of your dailies) to earn the day's ✗ on the calendar.</div>`
         + (S.habits.length ? S.habits.map(h => `
@@ -2520,7 +2487,8 @@
         : v === 3
           ? `<b style="color:var(--blue)">Middle</b> → iterate existing screens, client revisions, refining`
           : `<b style="color:var(--vermilion)">Trough</b> → invoices, email, file org, exporting assets, collecting references`;
-      const eDays = Object.keys(S.energy || {}).sort().slice(-14);
+      const eFrom = addDays(focusToday(), -13);   // the real last 14 days, not the last 14 records
+      const eDays = Object.keys(S.energy || {}).sort().filter(k => k >= eFrom);
       const eAvg = sl => { const vs = eDays.map(k => energyOf(S.energy[k], sl)).filter(v => v != null); return vs.length ? (vs.reduce((a, b) => a + b, 0) / vs.length).toFixed(1) : "–"; };
       const energyCard = `<div class="card col" style="gap:8px">
       <div class="section" style="margin:0">🔋 ENERGY MAP</div>
@@ -2609,7 +2577,7 @@
       <div class="section">🎮 GAME TIME PROTOCOL</div>
       <div style="font-size:28px;font-family:'JetBrains Mono',monospace;color:${S.bank < 0 ? "var(--vermilion)" : "var(--gold)"}">${S.bank} min <span style="font-size:13px;color:var(--muted)">${S.bank < 0 ? "in debt" : "in bank"}</span></div>
       ${S.bank < 0 ? `<div style="color:var(--vermilion);font-weight:600">💸 ${-S.bank}m of debt from missed days. Game and phone stay locked until quests and focus sessions pay it back.</div>` : ""}
-      <div class="meta">Miss a day and the System takes <b style="color:var(--vermilion)">${missPenalty()}m</b> — half your normal day (${Math.round(avgDayEarn())}m avg) — and the bank can go negative. A 🛡 shield covers one missed day.</div>
+      <div class="meta">Skip a whole day (open nothing, do nothing) and the System takes <b style="color:var(--vermilion)">${missPenalty()}m</b> — half your normal day (${Math.round(avgDayEarn())}m avg) — and the bank can go negative. A 🛡 shield covers one missed day.</div>
       <div class="meta">Game today: ${S.usedToday} / ${cap} min. Cap = 240 base ${smallSlain || bigSlain ? `+ boss bonuses (${smallSlain}×1% + ${bigSlain}×25%) = <b style="color:var(--gold)">${fmtH(cap)}</b>` : "(slay bosses to raise it)"}. Remaining: ${gameLeft} min.</div>
       <div class="track"><div class="fill" style="width:${Math.min(100, S.usedToday / cap * 100)}%;${S.usedToday >= cap ? "background:var(--vermilion)" : ""}"></div></div>
       <div class="row"><input id="gm" type="number" placeholder="Game minutes played"><button class="gold" ${gameLeft <= 0 || S.bank <= 0 ? "disabled" : ""} onclick="act.logGame()">Spend</button></div>
@@ -2627,7 +2595,7 @@
       <div style="font-size:14px;line-height:1.6;color:var(--soft)">
         The dopamine isn't in the reward — it's in the <b>wait</b>. The chest only unlocks after ALL dailies. The loot is random.
         Game and phone time are <b>earned and capped</b>. Streaks multiply your XP (7d ×1.1 · 14d ×1.2 · 30d ×1.5) —
-        and breaking one should sting. Missing a full day triggers <b>Fatigue</b>: half rewards until you edit again.
+        and breaking one should sting. Skipping a whole day triggers <b>Fatigue</b>: half rewards until you finish any task again.
       </div>
     </div>`;
 
@@ -2761,21 +2729,23 @@
       if (syncing) { syncAgain = true; return; }
       syncing = true;
       const started = Date.now();
+      let ok = false;
       try {
         await syncState();
         const got = await pullLogs();
-        await refundBugPenalties();
-        setBankOnce();
+        bonusOnce();
         await pushLogs();
         lastSync = new Date(); cloudMsg = "";
         if (got && S) loadWorkTotals();
+        ok = true;
       } catch (e) {
         cloudMsg = navigator.onLine ? "⚠ Sync failed: " + (e.message || e) : "Offline — changes will sync when you're back online.";
       }
-      syncing = false; lastSyncTry = started;
-      // Roll the day over only after the cloud save is in, so the reset judges
-      // yesterday on the newest data rather than this device's stale copy.
-      checkRollover();
+      syncing = false;
+      // Only a sync that actually saw the cloud counts: a failed one must not let a
+      // timer finish on stale data, or roll the day over on this device's old copy
+      // (that charged false missed days and then overwrote the other device).
+      if (ok) { lastSyncTry = started; checkRollover(); }
       if (S) refreshCloudCard();
       if (syncAgain) { syncAgain = false; sync(); }
     }
@@ -2890,9 +2860,22 @@
       const u = document.getElementById("gUser"); if (u && !gateBusy) u.focus();
     }
     async function enterApp() {
-      if (navigator.onLine && sb) await Promise.race([syncState().catch(() => { }), new Promise(r => setTimeout(r, 4000))]);
+      // The first cloud pull holds the sync lock until it really finishes, so no
+      // second sync runs beside it. If it is slower than 4s the app opens anyway,
+      // but the daily reset waits for it: rolling the day over on this device's
+      // old copy is what charged false missed days.
+      if (navigator.onLine && sb) {
+        syncing = true; deferReset = true;
+        let done = false;
+        const first = syncState().then(() => { done = true; }, () => { }).finally(() => {
+          syncing = false; deferReset = false;
+          if (S) { if (done) checkRollover(); else { load(); render(true); } }
+          if (cloudUser) sync();
+        });
+        await Promise.race([first, new Promise(r => setTimeout(r, 4000))]);
+      }
       load(); render(); loadWorkTotals();
-      if (cloudUser) sync();
+      if (cloudUser && !syncing) sync();
     }
     // Erase every trace of the System from this browser.
     async function wipeDevice() {
