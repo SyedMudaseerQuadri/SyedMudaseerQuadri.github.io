@@ -1076,6 +1076,63 @@
       raidMsg = "🎯 Deep skill is now Video Editing & Design Thinking (fresh start). Marketing moved to Partial with its history.";
       save(); render(true);
     }
+    // Repair (2026-12-24): a sync helper briefly shared the name setBase() with the
+    // bucket-size helper, so focus sessions paid NaN minutes and XP (shown as
+    // "null min"), and the daily reset blanked bucket set sizes. Rebuild the bank
+    // from the ledger (anchored on the "Bank set to 240m" entry), XP from the
+    // ledger and category totals, and the set sizes from their quests.
+    async function repairOnce() {
+      const F = "repair-setbase-2026-12-24";
+      if (!S || !Array.isArray(S.fixes) || S.fixes.includes(F)) return;
+      const fin = x => typeof x === "number" && isFinite(x);
+      S.pomo.sets.forEach(st => {
+        if (!fin(st.total) || st.total < 1) {
+          const d = S.dailies.find(x => x.id === st.taskId);
+          st.total = fin(st.base) && st.base >= 1 ? st.base : (d && d.timers) || Math.max(1, Math.ceil(st.done || 0));
+        }
+        if (!fin(st.done)) st.done = 0;
+      });
+      const brokenCats = Object.keys(S.catXp).filter(c => !fin(S.catXp[c]));
+      if (!fin(S.bank) || !fin(S.xp) || brokenCats.length) {
+        const txs = (await dbGetAll("transactions")).sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+        const pm = new Map((await dbGetAll("pomodoro")).filter(p => p.cid).map(p => [p.cid, p]));
+        const pick = (r, f, re) => { if (fin(r[f])) return r[f]; const m = (r.label || "").match(re); return m ? +m[1] : 0; };
+        const rows = txs.map(r => {
+          let min = pick(r, "min", /\+(\d+) min/), xp = pick(r, "xp", /\+(\d+) XP/);
+          if (r.type === "pomodoro" && (!fin(r.min) || !fin(r.xp))) {
+            const p = pm.get(String(r.cid || "").replace(/^tx-/, "")) || {};
+            const diff = ((r.label || "").match(/· (Easy|Medium|Hard)\s*$/) || [])[1] || POMO_NOSET;
+            const set = S.pomo.sets.find(x => x.name === p.set);
+            const base = set ? setBase(set) : 1, fill = fin(p.fill) ? p.fill : 1, mult = fin(p.mult) ? p.mult : 1;
+            min = Math.max(1, Math.round(DIFF[diff].min / base * fill * mult));
+            xp = Math.max(1, Math.round(DIFF[diff].xp / base * fill * mult));
+            r.min = min; r.xp = xp; dbPut("transactions", r);   // the ledger shows real numbers again
+          }
+          return { r, min, xp };
+        });
+        if (!fin(S.bank)) {
+          let at = -1;
+          rows.forEach((x, i) => { if (/^Bank set to 240m/.test(x.r.label || "")) at = i; });
+          const after = rows.slice(at + 1).reduce((a, x) => a + x.min, 0);
+          S.bank = Math.round((at >= 0 ? 240 : 30) + after);
+        }
+        brokenCats.forEach(c => {
+          S.catXp[c] = Math.max(0, Math.round(rows.filter(x => (x.r.cat || (x.r.type === "boss" ? "Work" : null)) === c).reduce((a, x) => a + x.xp, 0)));
+        });
+        if (!fin(S.xp)) {
+          const fromLog = rows.reduce((a, x) => a + x.xp, 0);
+          const fromCats = Object.values(S.catXp).reduce((a, v) => a + (fin(v) ? v : 0), 0);
+          S.xp = Math.max(0, Math.round(Math.max(fromLog, fromCats)));
+        }
+      }
+      if (!fin(S.usedToday)) S.usedToday = 0;
+      if (!fin(S.phoneToday)) S.phoneToday = 0;
+      if (!fin(S.bankStart)) S.bankStart = S.bank;
+      S.earnHist = (S.earnHist || []).filter(x => x && fin(x.m));
+      S.fixes.push(F);
+      raidMsg = "🔧 Fixed: bank restored to " + S.bank + "m and XP to " + S.xp + " (a bug had blanked them).";
+      save(); render(true);
+    }
     // The streak moves at most once per System day. Clearing every daily credits
     // it; un-ticking one that day takes the credit back, so tick/untick/tick
     // can't farm it.
@@ -2827,6 +2884,7 @@
         const got = await pullLogs();
         bonusOnce();
         focusSwapOnce();
+        await repairOnce();
         await pushLogs();
         lastSync = new Date(); cloudMsg = "";
         if (got && S) loadWorkTotals();
@@ -2851,8 +2909,8 @@
     // the very same field does the newer device win that one field.
     const SYNC_BASE = "lifesys-sync-base";
     const ADDITIVE = /^(xp|bank|bankStart|earnings|usedToday|phoneToday|catXp\.[^.]+|pipe\.[^.]+)$/;
-    function getBase() { try { return JSON.parse(lsGet(SYNC_BASE) || "null"); } catch (e) { return null; } }
-    function setBase(st) { lsSet(SYNC_BASE, JSON.stringify(st)); }
+    function getSyncBase() { try { return JSON.parse(lsGet(SYNC_BASE) || "null"); } catch (e) { return null; } }
+    function saveSyncBase(st) { lsSet(SYNC_BASE, JSON.stringify(st)); }
     function jeq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
     function isObj(x) { return x !== null && typeof x === "object" && !Array.isArray(x); }
     function merge3(base, mine, theirs, mineNewer, path) {
@@ -2919,7 +2977,7 @@
         } else if (lrev > synced && local) {
           // Both sides changed. Merge field by field when we know the common base
           // and neither device rolled the day since (a day change rewrites too much).
-          const base = getBase();
+          const base = getSyncBase();
           if (base && base._rev === synced && base.day === local.day && base.day === remote.day) {
             const merged = merge3(base, local, remote, lrev > rrev, "");
             merged._rev = Math.max(Date.now(), lrev + 1, rrev + 1);
@@ -2928,7 +2986,7 @@
             const now = localState();
             let fin = merged;
             if (now && now._rev !== lrev) { fin = merge3(local, now, merged, true, ""); fin._rev = Date.now() + 1; }
-            lsSet(KEY, JSON.stringify(fin)); lsSet(SYNC_REV, String(merged._rev)); setBase(merged);
+            lsSet(KEY, JSON.stringify(fin)); lsSet(SYNC_REV, String(merged._rev)); saveSyncBase(merged);
             if (S) { load(); render(true); }
             if (fin !== merged) schedulePush();
             return;
@@ -2937,14 +2995,14 @@
         } else take = true;
       }
       if (take) {
-        lsSet(KEY, JSON.stringify(remote)); lsSet(SYNC_REV, String(rrev)); setBase(remote);
+        lsSet(KEY, JSON.stringify(remote)); lsSet(SYNC_REV, String(rrev)); saveSyncBase(remote);
         if (S) { load(); render(true); }
         return;
       }
       if (local && (rrev < 0 || lrev > synced || first)) {
         if (!(await writeCloud(local, remote))) return false;
-        lsSet(SYNC_REV, String(lrev)); setBase(local);
-      } else if (local && lrev === synced && !getBase()) setBase(local);
+        lsSet(SYNC_REV, String(lrev)); saveSyncBase(local);
+      } else if (local && lrev === synced && !getSyncBase()) saveSyncBase(local);
     }
     async function pullLogs() {
       let cur = +lsGet(LOG_CURSOR) || 0, got = 0;
@@ -3046,6 +3104,7 @@
       }
       load(); render(); loadWorkTotals();
       if (cloudUser && !syncing) sync();
+      if (!cloudUser) repairOnce();
     }
     // Erase every trace of the System from this browser.
     async function wipeDevice() {
