@@ -1237,7 +1237,7 @@
         S.dayOff = null;
         // a daily's bucket set empties with the daily, instead of staying DONE
         // forever and logging tomorrow's work as overtime
-        S.pomo.sets.forEach(s => { if (s.taskId && S.dailies.some(d => d.id === s.taskId)) { s.done = 0; s.total = setBase(s); } });
+        S.pomo.sets.forEach(s => { if (s.taskId && S.dailies.some(d => d.id === s.taskId)) { s.done = 0; s.manual = 0; s.total = setBase(s); } });
         S.tomorrow.forEach(q => pushDaily(q));   // quests planned last night join today's list
         S.tomorrow = [];
         S.usedToday = 0; S.phoneToday = 0; S.chestOpened = false; S.bankStart = S.bank; S.raidToday = false; S.anyToday = false;
@@ -1837,8 +1837,20 @@
       tickBucket(id, i) {
         const s = S.pomo.sets.find(x => x.id === id); if (!s) return;
         // manual taps snap to whole buckets, clearing any partial fill
-        s.done = i < s.done ? i : i + 1;
-        logTx("bucket", "Bucket " + fmtBk(s.done) + "/" + s.total + " — " + s.name);
+        const old = s.done || 0;
+        s.done = i < old ? i : i + 1;
+        // A bucket ticked by hand pays like one filled by a timer (1/N of the
+        // set's rate); unticking takes it back. s.manual counts hand-ticked
+        // buckets, so the rounding can't be farmed by tick/untick.
+        const delta = s.done - old, before = s.manual || 0;
+        s.manual = before + delta;
+        const min = Math.round(s.manual * bucketMin(s)) - Math.round(before * bucketMin(s));
+        const xp = Math.round(s.manual * bucketXp(s)) - Math.round(before * bucketXp(s));
+        const cat = s.cat || "Editing";
+        S.bank += min; S.xp = Math.max(0, S.xp + xp); S.catXp[cat] = Math.max(0, (S.catXp[cat] || 0) + xp);
+        if (delta > 0) workDone();
+        logTx("bucket", "Bucket " + fmtBk(s.done) + "/" + s.total + " — " + s.name + (min || xp ? " (" + (min >= 0 ? "+" : "") + min + "m, " + (xp >= 0 ? "+" : "") + xp + " XP)" : ""), { min, xp, cat });
+        if (min || xp) pomoMsg = (min >= 0 ? "🪣 Bucket ticked: +" + min + "m, +" + xp + " XP." : "🪣 Bucket unticked: " + min + "m, " + xp + " XP.");
         save(); render();
       },
       // ---- spring model journal ----
